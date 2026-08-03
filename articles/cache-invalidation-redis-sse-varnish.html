@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cache Invalidation at Scale: Redis Streams, SSE & Varnish PURGE — Shihab Jamil</title>
+  <meta name="description" content="Splitting caching and invalidation into two services, connected by a Redis Streams signal that fans out to Varnish PURGE and a live SSE broadcast." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%236366F1'/><text x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='13' font-weight='700' fill='white'>SJ</text></svg>" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="article.css" rel="stylesheet" />
+  <style>
+    /* PAGE-SPECIFIC DIAGRAMS */
+    .fanout-card {
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px 22px;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .fanout-head { display: flex; align-items: center; gap: 10px; }
+    .fanout-icon {
+      width: 32px; height: 32px;
+      background: var(--accent-soft);
+      border-radius: 8px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 16px;
+      flex-shrink: 0;
+    }
+    .fanout-name { font-size: 13.5px; font-weight: 700; color: var(--text-primary); }
+    .fanout-desc { font-size: 12.5px; color: var(--text-secondary); line-height: 1.6; }
+
+    .step-list { display: flex; flex-direction: column; gap: 0; counter-reset: step; }
+    .step-item {
+      display: flex;
+      gap: 14px;
+      padding: 14px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .step-item:last-child { border-bottom: none; }
+    .step-num {
+      counter-increment: step;
+      flex-shrink: 0;
+      width: 26px; height: 26px;
+      border-radius: 50%;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: 'Geist Mono', monospace;
+      font-size: 12px;
+      font-weight: 700;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .step-num::before { content: counter(step); }
+    .step-body { font-size: 14px; color: var(--text-secondary); line-height: 1.7; padding-top: 3px; }
+    .step-body strong { color: var(--text-primary); }
+  </style>
+</head>
+<body>
+
+  <nav>
+    <div class="nav-inner">
+      <a href="../index.html#hero" class="nav-logo">&lt;<span>SJ</span>/&gt;</a>
+      <a href="../index.html#articles" class="back-link">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+        Back to portfolio
+      </a>
+    </div>
+  </nav>
+
+  <div class="container">
+    <header class="article-header">
+      <div class="article-badge">System Design &middot; Caching</div>
+      <h1 class="article-title">Cache Invalidation at Scale: Redis Streams, SSE, and Varnish PURGE</h1>
+      <p class="article-dek">Splitting "who caches" from "who invalidates" into two services — connected by a durable signal instead of a direct call — turns cache invalidation from a tangle of point-to-point calls into one clean, replayable event.</p>
+      <div class="article-meta">
+        <span>Shihab Jamil</span><span class="dot"></span><span>Redis</span><span class="dot"></span><span>Varnish</span><span class="dot"></span><span>SSE</span>
+      </div>
+    </header>
+
+    <article>
+      <div class="prose">
+
+        <h2>The problem: two hard things in computer science</h2>
+        <p>The old joke is that there are only two hard problems in computer science: cache invalidation, naming things, and off-by-one errors. Cache invalidation earns its spot because caching is easy in isolation — the hard part is telling <em>every</em> layer that's holding a copy of the data that it's now stale, without either missing a copy (stale reads) or purging so aggressively you lose the point of caching in the first place.</p>
+        <p>That gets harder as soon as more than one service is involved. If the service that <em>writes</em> content is also the one that has to know about every Varnish node, every SSE listener, and every downstream cache, it ends up doing infrastructure work that has nothing to do with its actual job. The fix is to split it into two services with one job each:</p>
+        <ul>
+          <li><strong>Caching service</strong> — owns the data, serves cached reads, and knows the instant something changes</li>
+          <li><strong>Invalidation service</strong> — owns nothing but the fan-out: turning one "this changed" signal into every purge and notification that needs to happen because of it</li>
+        </ul>
+        <p>The two are connected by a signal, not a function call — so the caching service doesn't need to know or care who's listening.</p>
+
+        <h2>Architecture at a glance</h2>
+        <div class="diagram-card">
+          <div class="arch-flow">
+            <div class="arch-stage">
+              <div class="arch-icon">📝</div>
+              <div class="arch-name">Caching Service</div>
+              <div class="arch-desc">Serves cached reads. On write, publishes a change event — nothing more.</div>
+            </div>
+            <div class="arch-arrow"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
+            <div class="arch-stage">
+              <div class="arch-icon">📡</div>
+              <div class="arch-name">Redis Stream</div>
+              <div class="arch-desc">Durable, ordered, replayable log of change events — the decoupling point.</div>
+            </div>
+            <div class="arch-arrow"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
+            <div class="arch-stage">
+              <div class="arch-icon">🧹</div>
+              <div class="arch-name">Invalidation Service</div>
+              <div class="arch-desc">Consumes the stream, decides what's affected, fans the signal out.</div>
+            </div>
+          </div>
+          <p class="diagram-caption">The caching service never talks to Varnish or any SSE client directly — it only ever emits one event.</p>
+        </div>
+
+        <div class="panel-grid">
+          <div class="fanout-card">
+            <div class="fanout-head">
+              <div class="fanout-icon">🚪</div>
+              <div class="fanout-name">Fan-out target 1 — Varnish fleet</div>
+            </div>
+            <p class="fanout-desc">Targeted PURGE / BAN requests sent to every edge node caching the affected URL, so the next reader always gets fresh content.</p>
+          </div>
+          <div class="fanout-card">
+            <div class="fanout-head">
+              <div class="fanout-icon">📶</div>
+              <div class="fanout-name">Fan-out target 2 — SSE subscribers</div>
+            </div>
+            <p class="fanout-desc">A live broadcast to anything holding its own in-memory or local cache — admin dashboards, edge workers, other service instances — so they evict without polling.</p>
+          </div>
+        </div>
+
+        <h2>Why Redis Streams, not plain Pub/Sub</h2>
+        <p>Redis Pub/Sub is tempting because it's simple — <code>PUBLISH</code> and <code>SUBSCRIBE</code>, done. But it's fire-and-forget: if the invalidation service is mid-deploy or briefly disconnected when the event fires, that event is gone forever, and whatever it should have purged stays stale with no way to know. Streams fix exactly that gap.</p>
+
+        <div class="compare-table">
+          <div class="compare-row">
+            <div class="compare-cell compare-head before">PUB/SUB</div>
+            <div class="compare-cell compare-head after">STREAMS</div>
+          </div>
+          <div class="compare-row">
+            <div class="compare-cell">At-most-once — a missed subscriber loses the event</div>
+            <div class="compare-cell">At-least-once — events persist until acknowledged</div>
+          </div>
+          <div class="compare-row">
+            <div class="compare-cell">No replay — history is gone the instant it's published</div>
+            <div class="compare-cell">Full replay by ID — a restarted consumer picks up where it left off</div>
+          </div>
+          <div class="compare-row">
+            <div class="compare-cell">No consumer groups — every subscriber gets every message</div>
+            <div class="compare-cell">Consumer groups — scale invalidation workers horizontally, each event handled once</div>
+          </div>
+        </div>
+
+        <h2>The signal: what actually gets published</h2>
+        <p>The caching service publishes one small, self-describing event — nothing about who needs to act on it:</p>
+
+        <pre>XADD cache:invalidations * \
+  entity   "article" \
+  id       "12489" \
+  urls     "/news/12489,/news/12489/amp,/api/articles/12489" \
+  tags     "section:news,author:42" \
+  reason   "content-updated"</pre>
+
+        <p>The <code>urls</code> field drives the Varnish purge; the <code>tags</code> field lets the invalidation service do broader sweeps later (e.g. "purge everything by author 42") without the caching service needing to enumerate every affected URL up front.</p>
+
+        <h2>Fan-out target 1: Varnish PURGE and BAN</h2>
+        <p>Varnish gives you two invalidation primitives, and the invalidation service picks whichever fits the event:</p>
+        <ul>
+          <li><strong>PURGE</strong> — removes one exact object from cache immediately. Cheap, precise, the default choice when the event lists specific URLs.</li>
+          <li><strong>BAN</strong> — marks anything matching a pattern as stale; a background lurker thread reclaims it lazily. Used for tag-based sweeps where enumerating every URL isn't practical.</li>
+        </ul>
+
+        <pre>sub vcl_recv {
+    if (req.method == "PURGE") {
+        if (client.ip !~ purge_acl) {
+            return (synth(405, "Not allowed"));
+        }
+        return (purge);
+    }
+}</pre>
+
+        <pre># Invalidation service, per URL in the event:
+curl -X PURGE https://edge-01.internal/news/12489
+curl -X PURGE https://edge-02.internal/news/12489
+
+# Tag-based sweep via BAN:
+varnishadm ban "obj.http.x-tags ~ section:news"</pre>
+
+        <h2>Fan-out target 2: SSE for the live broadcast</h2>
+        <p>Varnish handles the HTTP cache layer, but plenty of things hold their own copies too — an admin dashboard showing "last purged," an edge worker keeping a local LRU cache, another service instance with an in-process cache. Polling Redis for changes wastes cycles and adds latency; a raw WebSocket is more than the job needs, since nothing ever needs to talk back up the connection. <strong>Server-Sent Events</strong> fits the actual shape of the problem: one-directional, plain HTTP, automatic reconnect built into every browser and most HTTP clients.</p>
+
+        <pre>// Invalidation service — SSE endpoint
+app.get('/events/invalidations', (req, res) => {
+  res.set({
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+  });
+
+  const send = (id, data) => {
+    res.write(`id: ${id}\n`);
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+  };
+
+  const lastId = req.headers['last-event-id'] || '$';
+  subscribeFromStreamId(lastId, (id, event) => send(id, event));
+
+  req.on('close', () => unsubscribe());
+});</pre>
+
+        <p>The client's <code>Last-Event-ID</code> header is the piece that matters most: if a browser tab or edge worker drops its connection for ten seconds, reconnecting sends that header automatically, and the invalidation service resumes the Redis Stream read from exactly that ID — no gap, no missed purge, no client-side bookkeeping required.</p>
+
+        <h2>Putting it together</h2>
+        <div class="diagram-card">
+          <div class="step-list">
+            <div class="step-item"><div class="step-num"></div><div class="step-body">An editor updates an article. The <strong>caching service</strong> writes through to its own cache, then <code>XADD</code>s one event to the Redis Stream — synchronously, so publish failure is visible immediately instead of silently lost.</div></div>
+            <div class="step-item"><div class="step-num"></div><div class="step-body">The <strong>invalidation service</strong>, running as a Redis Streams consumer group, reads the event. If two workers are running for throughput, the group guarantees only one of them handles it.</div></div>
+            <div class="step-item"><div class="step-num"></div><div class="step-body">It resolves the affected URLs and tags, then fires <strong>PURGE</strong> requests at every Varnish node in the fleet in parallel.</div></div>
+            <div class="step-item"><div class="step-num"></div><div class="step-body">In the same handler, it <strong>broadcasts the event over SSE</strong> to every open connection — dashboards update their "last purged" indicator, edge workers evict the URL from their local cache.</div></div>
+            <div class="step-item"><div class="step-num"></div><div class="step-body">Once every purge succeeds, it <code>XACK</code>s the stream entry. If the service crashes mid-purge, the un-acked entry is still claimable by the next worker on restart — the purge simply runs again.</div></div>
+          </div>
+        </div>
+
+        <h2>Handling the failure modes</h2>
+        <div class="callout">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg>
+          <p><strong>Purges must be idempotent.</strong> Because Streams guarantee at-least-once delivery, the same event can be processed twice — once before a crash, once again after restart. A PURGE that runs twice against an already-cold cache is a harmless no-op; a fix that assumed exactly-once delivery would corrupt state on the second run.</p>
+        </div>
+        <ul>
+          <li><strong>Invalidation service restarts mid-purge</strong> — the stream entry stays unacknowledged and is reclaimed by the consumer group on restart; the purge simply re-fires.</li>
+          <li><strong>An SSE client disconnects briefly</strong> — it reconnects with <code>Last-Event-ID</code> and the invalidation service replays everything it missed straight from the Redis Stream.</li>
+          <li><strong>One Varnish node is down</strong> — its purge call fails independently of the others; a dead node serving stale content until it recovers is an acceptable trade-off against blocking every other node's purge on one failure.</li>
+        </ul>
+
+        <h2>Key takeaways</h2>
+        <div class="takeaway-list">
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>Separate the service that <strong>knows</strong> data changed from the service that <strong>acts</strong> on it — connect them with an event, not a direct call.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>Redis Streams beat Pub/Sub here specifically because invalidation can't afford to silently drop a missed event.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>Varnish's PURGE vs. BAN split maps directly onto "I know the exact URLs" vs. "I know the pattern" — pick per event, not globally.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>SSE fits one-directional server-push better than WebSockets when clients never need to talk back — and <code>Last-Event-ID</code> gives you resumability for free.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>Every purge handler must tolerate running twice — at-least-once delivery makes that a certainty, not an edge case.</span></div>
+        </div>
+
+        <div class="article-cta">
+          <p>Untangling cache consistency across services that were never designed to talk to each other?</p>
+          <a href="../index.html#contact" class="btn-primary">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+            Get in touch
+          </a>
+        </div>
+
+      </div>
+    </article>
+  </div>
+
+  <footer>
+    <div class="container">
+      <p>© 2026 shihab.dev &middot; Md Shihab Jamil &middot; Atlanta, GA</p>
+    </div>
+  </footer>
+
+</body>
+</html>

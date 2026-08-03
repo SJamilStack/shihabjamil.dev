@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Styleguide Container Stuck in an Infinite Restart Loop — Shihab Jamil</title>
+  <meta name="description" content="A race condition between two containers sharing a Docker volume caused 6,000 restart signals on every deployment. How debouncing the file watcher fixed it for good." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%236366F1'/><text x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='13' font-weight='700' fill='white'>SJ</text></svg>" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="article.css" rel="stylesheet" />
+  <style>
+    /* PAGE-SPECIFIC DIAGRAMS */
+    .volume-flow { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; }
+    .volume-node {
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      border-radius: 10px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 4px;
+      min-width: 140px;
+    }
+    .volume-node.shared { background: var(--accent-soft); border-color: rgba(99,102,241,0.25); }
+    .volume-node .vn-icon { font-size: 20px; }
+    .volume-node .vn-name { font-size: 12px; font-weight: 700; color: var(--text-primary); }
+    .volume-node .vn-desc { font-size: 10.5px; color: var(--text-muted); line-height: 1.5; max-width: 150px; }
+    .volume-arrow { color: var(--text-muted); flex-shrink: 0; }
+    @media (max-width: 640px) {
+      .volume-flow { flex-direction: column; }
+      .volume-arrow { transform: rotate(90deg); }
+    }
+  </style>
+</head>
+<body>
+
+  <nav>
+    <div class="nav-inner">
+      <a href="../index.html#hero" class="nav-logo">&lt;<span>SJ</span>/&gt;</a>
+      <a href="../index.html#articles" class="back-link">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+        Back to portfolio
+      </a>
+    </div>
+  </nav>
+
+  <div class="container">
+    <header class="article-header">
+      <div class="article-badge">Incident Investigation &middot; Case Study</div>
+      <h1 class="article-title">Styleguide Container Stuck in an Infinite Restart Loop</h1>
+      <p class="article-dek">Every deployment sent one container into an endless <code>Restarting (Exit Code 1)</code> loop. The cause wasn't a broken build — it was a race no one had written a rule against.</p>
+      <div class="article-meta">
+        <span>Shihab Jamil</span><span class="dot"></span><span>Docker</span><span class="dot"></span><span>Node.js</span><span class="dot"></span><span>Race Conditions</span>
+      </div>
+    </header>
+
+    <article>
+      <div class="prose">
+
+        <h2>The situation</h2>
+        <p>A containerised Pattern Lab styleguide was crashing continuously on the test environment after a routine deployment. Docker showed the container stuck in a <code>Restarting (Exit Code 1)</code> loop. The logs were flooded with thousands of lines like:</p>
+
+        <pre>restarting script because ../templates/_base/_annotations changed
+restarting script because ../templates/_base/_patterns changed
+...
+Forever detected script was killed by signal: SIGKILL
+Script restart attempt #1
+Script restart attempt #2
+...</pre>
+
+        <p>The customer flagged it as urgent because staging and production run from the same codebase, and they were holding back a production deployment out of concern it might happen there too.</p>
+
+        <h2>Digging into the architecture</h2>
+        <p>The styleguide container runs <strong>Pattern Lab PHP</strong>, a tool that compiles Twig templates into a visual component browser — useful for developers and designers to preview UI components in isolation. Two containers share a Docker named volume:</p>
+
+        <div class="diagram-card">
+          <div class="volume-flow">
+            <div class="volume-node">
+              <div class="vn-icon">🔄</div>
+              <div class="vn-name">rsync container</div>
+              <div class="vn-desc">Watches the publications repo on the host, syncs changes in</div>
+            </div>
+            <div class="volume-arrow"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
+            <div class="volume-node shared">
+              <div class="vn-icon">💾</div>
+              <div class="vn-name">Shared Docker volume</div>
+              <div class="vn-desc">~6,000 template files across six publication variants</div>
+            </div>
+            <div class="volume-arrow"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
+            <div class="volume-node">
+              <div class="vn-icon">🎨</div>
+              <div class="vn-name">styleguide container</div>
+              <div class="vn-desc">Watches the volume, regenerates the styleguide on change</div>
+            </div>
+          </div>
+          <p class="diagram-caption">The styleguide used <code>forever</code> (a Node.js process manager) with <code>chokidar</code> (a file-watching library) to detect changes. Every detected change sent <code>SIGKILL</code> to the running generator and restarted it.</p>
+        </div>
+
+        <h2>The race condition</h2>
+        <p>On every deployment, <code>docker-compose down -v</code> wipes all Docker volumes. When the stack comes back up, the shared volume is empty. The rsync container then has to write the <strong>entire</strong> templates directory into it from scratch — roughly 6,000 files.</p>
+        <p>Both containers start at the same time. <code>chokidar</code> initialises, scans the volume to note what's already there, then announces itself <strong>ready</strong>. From that point, any new file appearing in the volume is treated as a real change.</p>
+
+        <div class="pull-question">The problem: rsync is still writing those 6,000 files when chokidar becomes ready. Every file written after that fires a separate restart signal.</div>
+
+        <p>Those signals <strong>queue up</strong>. <code>forever</code> processes them one by one — kill, restart, kill, restart — with no chance for the generator to ever complete. Eventually <code>forever</code> gave up and exited with code 1, Docker restarted the container, and the whole cycle repeated.</p>
+
+        <h2>The motion-sensor analogy</h2>
+        <p>Think of a motion-sensor light. Every time someone walks past, the timer resets to 2 minutes. The light only turns off once nobody has walked past for a full 2 minutes — it doesn't matter if 100 people walked past, it turns off exactly once. The old file watcher had no such logic: it was more like a light that flicked off and back on for every single person who walked by.</p>
+
+        <div class="panel-grid">
+          <div class="state-panel before">
+            <div class="state-panel-head">
+              <span class="state-panel-name">NO DEBOUNCE</span>
+              <span class="state-flag">before</span>
+            </div>
+            <div class="event-strip">
+              <span class="event-tick danger">kill</span><span class="event-tick danger">restart</span>
+              <span class="event-tick danger">kill</span><span class="event-tick danger">restart</span>
+              <span class="event-tick danger">kill</span><span class="event-tick danger">restart</span>
+              <span class="event-tick neutral">&times; 6,000</span>
+            </div>
+            <div class="bar-row"><span class="bar-label">Generator</span><div class="bar-track"><div class="bar-fill danger" style="width:100%"></div></div><span class="bar-status danger">never finishes</span></div>
+            <div class="state-outcome">Every file write fires its own kill + restart — the generator is killed before it can ever complete.</div>
+          </div>
+          <div class="state-panel after">
+            <div class="state-panel-head">
+              <span class="state-panel-name">500ms DEBOUNCE</span>
+              <span class="state-flag">after</span>
+            </div>
+            <div class="event-strip">
+              <span class="event-tick good">write</span><span class="event-tick good">write</span>
+              <span class="event-tick good">write</span><span class="event-tick neutral">&times; 6,000</span>
+              <span class="event-tick good">generate()</span>
+            </div>
+            <div class="bar-row"><span class="bar-label">Generator</span><div class="bar-track"><div class="bar-fill good" style="width:100%"></div></div><span class="bar-status good">runs once</span></div>
+            <div class="state-outcome">All 6,000 writes collapse into one regeneration, fired 500ms after the last write.</div>
+          </div>
+        </div>
+
+        <h2>The fix</h2>
+        <p>I replaced <code>forever</code>'s built-in file watching with a Node.js <code>fs.watch</code> watcher using a 500ms debounce timer. No matter how many files rsync writes, they all collapse into one regeneration triggered 500ms after the last write. A <code>busy</code> flag prevents a second regeneration from starting while one is already in progress. <code>forever</code> stayed in place, but stripped of its file-watching role — it now only handles crash recovery.</p>
+
+        <pre>fs.watch('/srv/templates', { recursive: true }, function(event, filename) {
+  if (!filename) return;
+  if (!/\.(twig|json|md|yaml|txt)$/.test(filename)) return;
+  clearTimeout(timer);
+  timer = setTimeout(regenerate, 500);  // reset on every event
+});</pre>
+
+        <h2>The outcome</h2>
+        <div class="check-list">
+          <div class="check-item"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 13l4 4L19 7"/></svg><span>Restart loop eliminated</span></div>
+          <div class="check-item"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 13l4 4L19 7"/></svg><span>Container stable on test environment, confirmed with live log monitoring</span></div>
+          <div class="check-item"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 13l4 4L19 7"/></svg><span>Production deployment unblocked — the styleguide service doesn't exist in staging or production, so the issue was fully isolated to the test environment</span></div>
+          <div class="check-item"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 13l4 4L19 7"/></svg><span>Fix committed to the start-pack repository</span></div>
+        </div>
+
+        <h2>Key takeaways</h2>
+        <div class="takeaway-list">
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>Shared Docker volumes between containers can create unexpected cross-container side effects — a write in one container is a file event in another.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span><code>depends_on</code> in Docker Compose only guarantees a container has <strong>started</strong>, not that it has <strong>finished</strong> its initialisation work.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>Debouncing is a simple but powerful pattern for handling bursts of events — wait for the noise to stop, then act once.</span></div>
+        </div>
+
+        <div class="article-cta">
+          <p>Chasing a race condition between containers that "shouldn't" be talking to each other?</p>
+          <a href="../index.html#contact" class="btn-primary">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+            Get in touch
+          </a>
+        </div>
+
+      </div>
+    </article>
+  </div>
+
+  <footer>
+    <div class="container">
+      <p>© 2026 shihab.dev &middot; Md Shihab Jamil &middot; Atlanta, GA</p>
+    </div>
+  </footer>
+
+</body>
+</html>

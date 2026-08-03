@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Docker CPU Shares Explained — Shihab Jamil</title>
+  <meta name="description" content="Understanding CPU limits, fairness, and resource control between Docker containers on a shared host." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%236366F1'/><text x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='13' font-weight='700' fill='white'>SJ</text></svg>" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="article.css" rel="stylesheet" />
+  <style>
+    /* PAGE-SPECIFIC DIAGRAMS */
+
+    .compare-head.limits { background: var(--diagram-limit-soft); color: var(--diagram-limit); }
+    .compare-head.shares { background: var(--diagram-share-soft); color: var(--diagram-share); }
+
+    /* HOST / CORE DIAGRAM */
+    .core-grid, .container-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+    .core-grid { margin-bottom: 12px; }
+    .core-chip, .container-chip {
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      border-radius: 8px;
+      padding: 10px 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    .container-chip {
+      background: var(--accent-soft);
+      border: 1px solid rgba(99,102,241,0.25);
+      color: var(--accent-hover);
+    }
+
+    /* CPU PANELS */
+    .panel-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    .cpu-panel {
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 22px;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .cpu-panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .cpu-panel-name {
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .cpu-panel.limits .cpu-panel-name { color: var(--diagram-limit); }
+    .cpu-panel.shares .cpu-panel-name { color: var(--diagram-share); }
+    .cpu-flag {
+      font-family: 'Geist Mono', monospace;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 6px;
+    }
+    .cpu-panel.limits .cpu-flag { color: var(--diagram-limit); background: var(--diagram-limit-soft); border: 1px solid rgba(99,102,241,0.2); }
+    .cpu-panel.shares .cpu-flag { color: var(--diagram-share); background: var(--diagram-share-soft); border: 1px solid rgba(22,163,74,0.2); }
+
+    .bar-row { display: flex; align-items: center; gap: 8px; }
+    .bar-label { width: 66px; font-size: 11px; font-weight: 600; color: var(--text-secondary); flex-shrink: 0; }
+    .bar-track { flex: 1; height: 14px; background: var(--bg-subtle); border-radius: 5px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 5px; }
+    .bar-fill.busy { background: var(--diagram-warn); }
+    .bar-fill.idle { background: var(--bg-muted); }
+    .bar-fill.fair { background: var(--diagram-share); opacity: 0.7; }
+    .bar-fill.capped { background: var(--diagram-limit); }
+    .bar-status { width: 56px; font-size: 10px; font-weight: 700; text-align: right; flex-shrink: 0; }
+    .bar-status.busy { color: var(--diagram-warn); }
+    .bar-status.idle { color: var(--text-muted); }
+    .bar-status.fair { color: var(--diagram-share); }
+    .bar-status.capped { color: var(--diagram-limit); }
+
+    .panel-note {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.6;
+    }
+    .panel-summary { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
+    .panel-list { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+    .panel-list li {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      padding-left: 14px;
+      position: relative;
+    }
+    .panel-list li::before {
+      content: '';
+      position: absolute; left: 0; top: 7px;
+      width: 3px; height: 3px; border-radius: 50%;
+    }
+    .cpu-panel.limits .panel-list li::before { background: var(--diagram-limit); }
+    .cpu-panel.shares .panel-list li::before { background: var(--diagram-share); }
+
+    /* SCENARIO BARS (busy/idle) */
+    .scenario { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; }
+    .scenario:last-child { margin-bottom: 0; }
+    .scenario-title { font-size: 12px; font-weight: 600; color: var(--text-primary); margin-bottom: 2px; }
+
+    @media (max-width: 640px) {
+      .panel-grid { grid-template-columns: 1fr; }
+      .core-grid, .container-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+
+  <nav>
+    <div class="nav-inner">
+      <a href="../index.html#hero" class="nav-logo">&lt;<span>SJ</span>/&gt;</a>
+      <a href="../index.html#articles" class="back-link">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+        Back to portfolio
+      </a>
+    </div>
+  </nav>
+
+  <div class="container">
+    <header class="article-header">
+      <div class="article-badge">Docker &middot; Resource Management</div>
+      <h1 class="article-title">Docker CPU Shares Explained: Understanding CPU Limits, Fairness, and Resource Control</h1>
+      <p class="article-dek">Two different ways Docker controls how much CPU time a container gets on a shared host — one sets a hard ceiling, the other sets a relative priority. Knowing which one to reach for is essential once you're running multiple containers in production.</p>
+      <div class="article-meta">
+        <span>Shihab Jamil</span><span class="dot"></span><span>Docker</span><span class="dot"></span><span>Linux</span><span class="dot"></span><span>DevOps</span>
+      </div>
+    </header>
+
+    <article>
+      <div class="prose">
+
+        <h2>The problem: one container can affect an entire server</h2>
+        <p>Docker makes it easy to run multiple applications — or multiple instances of the same application — on a single physical server. A typical production server might host four containers on four CPU cores, each using a modest, predictable slice of CPU.</p>
+        <p>But what happens when one container suddenly needs much more CPU? A traffic spike, a large batch job, a background task processing unexpected data, or a bug causing a process to spin — any of these can turn a well-behaved container into a resource hog.</p>
+
+        <div class="diagram-card">
+          <div class="diagram-card-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="1.8"><rect x="3" y="4" width="18" height="4" rx="1"/><rect x="3" y="10" width="18" height="4" rx="1"/><rect x="3" y="16" width="18" height="4" rx="1"/></svg>
+            One physical server — 4 CPU cores
+          </div>
+          <div class="core-grid">
+            <div class="core-chip">Core 1</div>
+            <div class="core-chip">Core 2</div>
+            <div class="core-chip">Core 3</div>
+            <div class="core-chip">Core 4</div>
+          </div>
+          <div class="container-grid">
+            <div class="container-chip">Container 1</div>
+            <div class="container-chip">Container 2</div>
+            <div class="container-chip">Container 3</div>
+            <div class="container-chip">Container 4</div>
+          </div>
+          <p class="diagram-caption">Four containers run on top of four shared cores. How much of each core a container can use depends on its CPU configuration.</p>
+        </div>
+
+        <p>Without any CPU management, Docker does not automatically prevent one container from using most of the server's CPU:</p>
+
+        <div class="panel-grid" style="grid-template-columns: 1fr 1fr;">
+          <div class="diagram-card" style="margin:0;">
+            <div class="diagram-card-title">Normal usage</div>
+            <div class="scenario">
+              <div class="bar-row"><span class="bar-label">Container 1</span><div class="bar-track"><div class="bar-fill fair" style="width:20%"></div></div><span class="bar-status fair">20%</span></div>
+              <div class="bar-row"><span class="bar-label">Container 2</span><div class="bar-track"><div class="bar-fill fair" style="width:15%"></div></div><span class="bar-status fair">15%</span></div>
+              <div class="bar-row"><span class="bar-label">Container 3</span><div class="bar-track"><div class="bar-fill fair" style="width:10%"></div></div><span class="bar-status fair">10%</span></div>
+              <div class="bar-row"><span class="bar-label">Container 4</span><div class="bar-track"><div class="bar-fill fair" style="width:25%"></div></div><span class="bar-status fair">25%</span></div>
+            </div>
+          </div>
+          <div class="diagram-card" style="margin:0;">
+            <div class="diagram-card-title">After a CPU spike</div>
+            <div class="scenario">
+              <div class="bar-row"><span class="bar-label">Container 1</span><div class="bar-track"><div class="bar-fill busy" style="width:100%"></div></div><span class="bar-status busy">390%</span></div>
+              <div class="bar-row"><span class="bar-label">Container 2</span><div class="bar-track"><div class="bar-fill idle" style="width:5%"></div></div><span class="bar-status idle">5%</span></div>
+              <div class="bar-row"><span class="bar-label">Container 3</span><div class="bar-track"><div class="bar-fill idle" style="width:3%"></div></div><span class="bar-status idle">3%</span></div>
+              <div class="bar-row"><span class="bar-label">Container 4</span><div class="bar-track"><div class="bar-fill idle" style="width:2%"></div></div><span class="bar-status idle">2%</span></div>
+            </div>
+          </div>
+        </div>
+        <p>On a four-core server, 390% CPU means one container is consuming almost all available CPU. The others are still running, but they slow down as they compete for what's left — leading to slow response times, increased latency, failed health checks, unstable services, and difficulty even accessing the server.</p>
+
+        <div class="pull-question">How can we control CPU usage between Docker containers running on the same server?</div>
+        <p>Docker provides two main mechanisms, and they solve different problems: <code>--cpus</code> (CPU limits) and <code>--cpu-shares</code> (CPU shares).</p>
+
+        <h2>CPU limits: setting a maximum CPU amount</h2>
+        <p>A CPU limit defines the maximum CPU a container is allowed to consume. For example, <code>docker run --cpus=1</code> means the container can use at most one CPU core — even if the other three cores on the server are completely unused.</p>
+        <p>Think of CPU limits like a speed limit on a highway. If the limit is 60 mph, you can't drive faster even if the highway is empty.</p>
+
+        <h3>Why CPU limits are useful</h3>
+        <p>CPU limits are mainly used for protection. If a bug causes one container to enter a CPU-intensive loop, an unlimited container would spike to 390% and starve everything else. With <code>--cpus=2</code> set on that container, it's capped at roughly two cores — the problem stays isolated, and the remaining capacity is available for other containers, the OS, monitoring tools, and administrative access.</p>
+
+        <h3>The limitation of CPU limits</h3>
+        <p>CPU limits provide protection, but they can also waste performance. If every container on a 4-core server is capped at <code>--cpus=1</code>, and only one of them is busy while the other three sit idle, the busy container still can't exceed its 1-core cap — even though three full cores are going unused. For bursty workloads, that's not ideal. This is where CPU shares come in.</p>
+
+        <h2>CPU shares: sharing CPU fairly</h2>
+        <p>CPU shares work differently. Instead of defining a maximum amount of CPU, shares define how CPU should be divided <em>when multiple containers need it at the same time</em>.</p>
+        <p>A common misconception: setting <code>--cpu-shares=1024</code> does <strong>not</strong> mean a container is capped at some percentage of CPU. CPU shares are not a limit. They don't reserve CPU, and they don't prevent a container from using all available CPU — they only influence distribution during contention.</p>
+
+        <div class="panel-grid">
+          <div class="cpu-panel limits">
+            <div class="cpu-panel-head">
+              <span class="cpu-panel-name">CPU LIMITS</span>
+              <span class="cpu-flag">--cpus=1</span>
+            </div>
+            <div class="bar-row"><span class="bar-label">Container 1</span><div class="bar-track"><div class="bar-fill capped" style="width:25%"></div></div><span class="bar-status capped">CAPPED</span></div>
+            <div class="bar-row"><span class="bar-label">Container 2</span><div class="bar-track"><div class="bar-fill idle" style="width:6%"></div></div><span class="bar-status idle">idle</span></div>
+            <div class="bar-row"><span class="bar-label">Container 3</span><div class="bar-track"><div class="bar-fill idle" style="width:4%"></div></div><span class="bar-status idle">idle</span></div>
+            <div class="bar-row"><span class="bar-label">Container 4</span><div class="bar-track"><div class="bar-fill idle" style="width:5%"></div></div><span class="bar-status idle">idle</span></div>
+            <div class="panel-note">3 idle cores go unused — Container 1 cannot exceed its 1-core cap, no matter what.</div>
+            <div class="panel-summary">Maximum CPU is fixed even when resources are available.</div>
+            <ul class="panel-list">
+              <li>Hard maximum — a container can never cross it</li>
+              <li>Protects the host against runaway CPU usage</li>
+              <li>May leave idle CPU capacity unused</li>
+            </ul>
+          </div>
+
+          <div class="cpu-panel shares">
+            <div class="cpu-panel-head">
+              <span class="cpu-panel-name">CPU SHARES</span>
+              <span class="cpu-flag">cpu-shares=1024</span>
+            </div>
+            <div class="bar-row"><span class="bar-label">Container 1</span><div class="bar-track"><div class="bar-fill busy" style="width:58%"></div></div><span class="bar-status busy">BUSY</span></div>
+            <div class="bar-row"><span class="bar-label">Container 2</span><div class="bar-track"><div class="bar-fill fair" style="width:18%"></div></div><span class="bar-status fair">fair share</span></div>
+            <div class="bar-row"><span class="bar-label">Container 3</span><div class="bar-track"><div class="bar-fill fair" style="width:14%"></div></div><span class="bar-status fair">fair share</span></div>
+            <div class="bar-row"><span class="bar-label">Container 4</span><div class="bar-track"><div class="bar-fill fair" style="width:10%"></div></div><span class="bar-status fair">fair share</span></div>
+            <div class="panel-note">Equal shares (1024 each) — Container 1 expands into idle capacity while others keep their fair minimum.</div>
+            <div class="panel-summary">CPU is shared based on priority during contention.</div>
+            <ul class="panel-list">
+              <li>Relative priority, not a hard cap</li>
+              <li>Better overall resource utilization</li>
+              <li>Only matters once containers compete for CPU</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>Scenario walkthrough: four instances, equal shares</h3>
+        <p>Imagine two servers with four CPU cores each, running eight instances total, every one configured with <code>--cpu-shares=1024</code>. Because every instance has the same share value, Docker treats them equally — but the outcome still depends entirely on who else is competing.</p>
+
+        <div class="diagram-card">
+          <div class="scenario">
+            <div class="scenario-title">Scenario 1 — only Instance 1 is busy</div>
+            <div class="bar-row"><span class="bar-label">Instance 1</span><div class="bar-track"><div class="bar-fill busy" style="width:95%"></div></div><span class="bar-status busy">3–4 cores</span></div>
+            <div class="bar-row"><span class="bar-label">Instance 2–4</span><div class="bar-track"><div class="bar-fill idle" style="width:4%"></div></div><span class="bar-status idle">idle</span></div>
+          </div>
+          <div class="scenario">
+            <div class="scenario-title">Scenario 2 — two instances busy</div>
+            <div class="bar-row"><span class="bar-label">Instance 1</span><div class="bar-track"><div class="bar-fill fair" style="width:50%"></div></div><span class="bar-status fair">≈2 cores</span></div>
+            <div class="bar-row"><span class="bar-label">Instance 2</span><div class="bar-track"><div class="bar-fill fair" style="width:50%"></div></div><span class="bar-status fair">≈2 cores</span></div>
+          </div>
+          <div class="scenario">
+            <div class="scenario-title">Scenario 3 — all four instances busy</div>
+            <div class="bar-row"><span class="bar-label">Instance 1</span><div class="bar-track"><div class="bar-fill fair" style="width:25%"></div></div><span class="bar-status fair">≈1 core</span></div>
+            <div class="bar-row"><span class="bar-label">Instance 2</span><div class="bar-track"><div class="bar-fill fair" style="width:25%"></div></div><span class="bar-status fair">≈1 core</span></div>
+            <div class="bar-row"><span class="bar-label">Instance 3</span><div class="bar-track"><div class="bar-fill fair" style="width:25%"></div></div><span class="bar-status fair">≈1 core</span></div>
+            <div class="bar-row"><span class="bar-label">Instance 4</span><div class="bar-track"><div class="bar-fill fair" style="width:25%"></div></div><span class="bar-status fair">≈1 core</span></div>
+          </div>
+          <p class="diagram-caption">A container with CPU shares can still consume the entire server when nothing else is competing — shares only kick in once there's contention.</p>
+        </div>
+
+        <h3>Increasing priority with CPU shares</h3>
+        <p>Shares can also express relative priority. If Instance 1 is set to <code>cpu-shares=2048</code> while Instances 2–4 stay at <code>1024</code>, Instance 1 has twice the share value. When all four compete, Instance 1 receives roughly twice the CPU of each of the others — but if the others are idle, Instance 1 can still use whatever's available. Shares influence fairness, not maximum usage.</p>
+
+        <h2>How Docker CPU shares work internally</h2>
+        <p>Docker relies on the Linux CPU scheduler, which continuously checks which containers need CPU, how much CPU time each has already received, and what their configured weights are. It then distributes CPU time in very small intervals. Over time, usage follows the configured share ratios — but it's not a fixed allocation; it adapts dynamically to the actual workload.</p>
+
+        <h2>CPU shares vs. CPU limits</h2>
+        <p>The easiest way to remember the difference is by the question each one answers:</p>
+
+        <div class="qa-table">
+          <div class="qa-row head"><div class="qa-cell">Question</div><div class="qa-cell">Solution</div></div>
+          <div class="qa-row"><div class="qa-cell">How much CPU can this container ever use?</div><div class="qa-cell">CPU Limit</div></div>
+          <div class="qa-row"><div class="qa-cell">Who gets CPU when multiple containers need it?</div><div class="qa-cell">CPU Shares</div></div>
+          <div class="qa-row"><div class="qa-cell">How do I protect my server?</div><div class="qa-cell">CPU Limit</div></div>
+          <div class="qa-row"><div class="qa-cell">How do I avoid wasting CPU during bursts?</div><div class="qa-cell">CPU Shares</div></div>
+          <div class="qa-row"><div class="qa-cell">How do I prioritize one workload?</div><div class="qa-cell">CPU Shares</div></div>
+        </div>
+
+        <h3>At a glance</h3>
+        <div class="compare-table">
+          <div class="compare-row">
+            <div class="compare-cell compare-head limits">CPU LIMITS</div>
+            <div class="compare-cell compare-head shares">CPU SHARES</div>
+          </div>
+          <div class="compare-row">
+            <div class="compare-cell">Hard maximum</div>
+            <div class="compare-cell">Relative priority</div>
+          </div>
+          <div class="compare-row">
+            <div class="compare-cell">Protects against runaway CPU usage</div>
+            <div class="compare-cell">Better resource utilization</div>
+          </div>
+          <div class="compare-row">
+            <div class="compare-cell">May leave CPU unused</div>
+            <div class="compare-cell">Only matters when containers compete</div>
+          </div>
+        </div>
+
+        <h2>Can we use both together?</h2>
+        <p>Yes — many production systems do. A common pattern combines CPU shares of <code>1024</code> across all instances for fair sharing during normal operation, with a CPU limit of <code>2</code> cores per instance as a ceiling. That gives fair CPU sharing day-to-day, and protection against any single container going rogue.</p>
+
+        <h2>Final takeaways</h2>
+        <div class="takeaway-list">
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span><strong>CPU limits (<code>--cpus</code>)</strong> create a hard ceiling.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span><strong>CPU shares (<code>--cpu-shares</code>)</strong> control fairness, not a maximum.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>CPU shares do not stop a container from using all available CPU when nothing else competes.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>CPU shares only matter once multiple containers compete for CPU at the same time.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>CPU limits protect the server from runaway containers; CPU shares improve performance for bursty workloads.</span></div>
+          <div class="takeaway-item"><span class="takeaway-icon">→</span><span>The right choice depends on whether your priority is protection or maximum resource utilization — production systems often use both together.</span></div>
+        </div>
+
+        <div class="article-cta">
+          <p>Have a similar infrastructure or resource-management problem you're working through?</p>
+          <a href="../index.html#contact" class="btn-primary">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+            Get in touch
+          </a>
+        </div>
+
+      </div>
+    </article>
+  </div>
+
+  <footer>
+    <div class="container">
+      <p>© 2026 shihab.dev &middot; Md Shihab Jamil &middot; Atlanta, GA</p>
+    </div>
+  </footer>
+
+</body>
+</html>

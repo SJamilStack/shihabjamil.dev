@@ -496,6 +496,40 @@
       margin-bottom: 20px;
     }
     .project-stack { display: flex; flex-wrap: wrap; gap: 6px; }
+    .project-desc code {
+      font-family: 'Geist Mono', monospace;
+      font-size: 0.88em;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--text-primary);
+    }
+
+    /* ARTICLES */
+    #articles .articles-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 20px;
+    }
+    .article-card-date {
+      font-size: 11px;
+      font-family: 'Geist Mono', monospace;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+    }
+    .article-card-link {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent);
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: auto;
+      transition: gap 0.15s;
+    }
+    .article-card-link:hover { gap: 10px; }
 
     /* AWARDS */
     #awards .awards-list {
@@ -643,6 +677,7 @@
         <li><a href="#experience">Experience</a></li>
         <li><a href="#skills">Skills</a></li>
         <li><a href="#projects">Projects</a></li>
+        <li><a href="#articles">Articles</a></li>
         <li><a href="#contact">Contact</a></li>
       </ul>
     </div>
@@ -1044,6 +1079,82 @@
             <span class="tag">React.js</span>
             <span class="tag">SCSS</span>
           </div>
+        </div>
+
+      </div>
+    </div>
+  </section>
+
+  <hr class="divider" />
+
+  <!-- ARTICLES -->
+  <section id="articles">
+    <div class="container">
+      <div class="section-label">Articles</div>
+      <h2 class="section-title">Notes <span>& writing</span></h2>
+      <div class="articles-grid">
+
+        <div class="project-card fade-up">
+          <div class="project-card-top">
+            <div class="project-icon">🐳</div>
+            <span class="project-badge">Article</span>
+          </div>
+          <div class="project-name">Docker CPU Shares Explained</div>
+          <div class="article-card-date">Aug 2026 &middot; 8 min read</div>
+          <p class="project-desc">
+            Why one Docker container can starve an entire server, and how <code>--cpus</code> (hard limits) and <code>--cpu-shares</code> (relative priority) solve two different problems. A practical breakdown of CPU protection vs. resource utilization for multi-container hosts.
+          </p>
+          <div class="project-stack" style="margin-bottom: 16px;">
+            <span class="tag">Docker</span>
+            <span class="tag">Linux</span>
+            <span class="tag">DevOps</span>
+          </div>
+          <a href="articles/docker-cpu-shares.html" class="article-card-link">
+            Read article
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </a>
+        </div>
+
+        <div class="project-card fade-up">
+          <div class="project-card-top">
+            <div class="project-icon">🔁</div>
+            <span class="project-badge">Case Study</span>
+          </div>
+          <div class="project-name">Styleguide Container Stuck in an Infinite Restart Loop</div>
+          <div class="article-card-date">Aug 2026 &middot; 6 min read</div>
+          <p class="project-desc">
+            A race condition between two containers sharing a Docker volume sent a Pattern Lab styleguide into a <code>Restarting (Exit Code 1)</code> loop on every deployment. How a 500ms debounce on the file watcher turned 6,000 restart signals into one clean regeneration.
+          </p>
+          <div class="project-stack" style="margin-bottom: 16px;">
+            <span class="tag">Docker</span>
+            <span class="tag">Node.js</span>
+            <span class="tag">Race Conditions</span>
+          </div>
+          <a href="articles/styleguide-restart-loop.html" class="article-card-link">
+            Read article
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </a>
+        </div>
+
+        <div class="project-card fade-up">
+          <div class="project-card-top">
+            <div class="project-icon">📡</div>
+            <span class="project-badge">Article</span>
+          </div>
+          <div class="project-name">Cache Invalidation at Scale</div>
+          <div class="article-card-date">Aug 2026 &middot; 9 min read</div>
+          <p class="project-desc">
+            Splitting a caching service from an invalidation service, connected by a Redis Streams signal that fans out to Varnish PURGE/BAN and a live SSE broadcast — with the failure modes (crash mid-purge, dropped SSE clients, dead edge nodes) worked through explicitly.
+          </p>
+          <div class="project-stack" style="margin-bottom: 16px;">
+            <span class="tag">Redis</span>
+            <span class="tag">Varnish</span>
+            <span class="tag">SSE</span>
+          </div>
+          <a href="articles/cache-invalidation-redis-sse-varnish.html" class="article-card-link">
+            Read article
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </a>
         </div>
 
       </div>
